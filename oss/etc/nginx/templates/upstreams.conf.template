@@ -1,17 +1,21 @@
-# Use NGINX's non-blocking DNS resolution
-resolver ${DNS_RESOLVERS};
+# Use NGINX's non-blocking DNS resolution.
+# valid=30s: re-resolve S3 frequently, since S3 rotates its IP addresses.
+# ipv6=off: the container network is IPv4 only.
+resolver ${DNS_RESOLVERS} valid=30s ipv6=off;
+resolver_timeout 5s;
 
-upstream storage_urls {
-    # Upstreams are not refreshed until NGINX configuration is reloaded.
-    # NGINX Plus will dynamically reload upstreams when DNS records are changed.
-
-    # Be sure to specify the port in the S3_SERVER and be sure that port
-    # corresponds to the https/http in the proxy_pass directive.
-    server ${S3_SERVER}:${S3_SERVER_PORT};
-
-    # Keep idle connections open to S3 for better performance
-    # This is especially important for serving many small files (e.g., Zoomify tiles)
-    keepalive 100;
-    keepalive_timeout 300s;
-    keepalive_requests 1000;
+# NGINX OSS resolves hostnames in an `upstream` block only once, at startup.
+# Long-running containers then keep sending traffic to S3 IPs that have been
+# retired, and those connections hang until proxy_connect_timeout.
+#
+# To avoid that, proxy_pass uses this variable instead of an upstream group.
+# When proxy_pass contains a variable whose value is not an upstream group
+# name, NGINX resolves it at request time with the resolver above (honouring
+# valid=30s). All A records returned are tried in turn, so
+# proxy_next_upstream can retry against a different S3 IP.
+#
+# Trade-off: there is no keepalive pool to S3 without an upstream block.
+# TLS sessions to S3 are still reused (proxy_ssl_session_reuse is on by default).
+map "" $s3_backend {
+    default "${S3_SERVER}:${S3_SERVER_PORT}";
 }
