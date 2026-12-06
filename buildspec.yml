@@ -1,0 +1,70 @@
+# CodeBuild: build the gateway image, test it, push it to ECR, and hand
+# CodeDeploy a revision (appspec + hooks + the exact image to run).
+#
+# Set per CodeBuild project:
+#   DEPLOY_ENV   staging | prod   (selects the ECR tag and the settings secret)
+# The project must run in privileged mode (Docker builds).
+version: 0.2
+
+env:
+  variables:
+    ECR_REPO: taksoai/nginx-s3-gateway
+
+phases:
+  pre_build:
+    on-failure: ABORT
+    commands:
+      - test -n "$DEPLOY_ENV" || { echo "DEPLOY_ENV is not set"; exit 1; }
+      - ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+      - REGISTRY=$ACCOUNT_ID.dkr.ecr.$AWS_DEFAULT_REGION.amazonaws.com
+      - IMAGE=$REGISTRY/$ECR_REPO
+      # Commit SHA from the pipeline source; fall back to a timestamp.
+      - SHORT_SHA=$(echo "${CODEBUILD_RESOLVED_SOURCE_VERSION:-}" | cut -c1-7)
+      - VERSION_TAG=$DEPLOY_ENV-${SHORT_SHA:-$(date +%Y%m%d%H%M%S)}
+      - echo "Building $IMAGE:$VERSION_TAG"
+      - aws ecr get-login-password --region $AWS_DEFAULT_REGION | docker login --username AWS --password-stdin $REGISTRY
+
+  build:
+    on-failure: ABORT
+    commands:
+      - docker build -f Dockerfile.oss --tag $IMAGE:$VERSION_TAG .
+      # NJS unit tests (AWS signature v2/v4, credentials handling).
+      - >-
+        docker run --rm -v "$PWD/test/unit:/var/tmp" --workdir /var/tmp
+        -e S3_DEBUG=true -e S3_STYLE=virtual
+        -e S3_ACCESS_KEY_ID=unit_test -e S3_SECRET_KEY=unit_test
+        -e S3_BUCKET_NAME=unit_test -e S3_SERVER=unit_test
+        -e S3_SERVER_PROTO=https -e S3_SERVER_PORT=443
+        -e S3_REGION=test-1 -e AWS_SIGS_VERSION=4
+        --entrypoint /usr/bin/njs $IMAGE:$VERSION_TAG
+        -t module -p /etc/nginx /var/tmp/s3gateway_test.js
+      # Render the templates through the real entrypoint and validate the config.
+      - >-
+        docker run --rm
+        -e S3_BUCKET_NAME=ci-check -e S3_ACCESS_KEY_ID=x -e S3_SECRET_KEY=y
+        -e S3_SERVER=s3.us-east-1.amazonaws.com -e S3_SERVER_PORT=443
+        -e S3_SERVER_PROTO=https -e S3_REGION=us-east-1 -e S3_STYLE=virtual
+        -e AWS_SIGS_VERSION=4 -e ALLOW_DIRECTORY_LIST=false
+        $IMAGE:$VERSION_TAG nginx -t
+
+  post_build:
+    on-failure: ABORT
+    commands:
+      - docker tag $IMAGE:$VERSION_TAG $IMAGE:$DEPLOY_ENV
+      - docker push $IMAGE:$VERSION_TAG
+      - docker push $IMAGE:$DEPLOY_ENV
+      # CodeDeploy hooks read this to deploy exactly the image built here
+      # (immutable SHA tag), not whatever :staging / :prod points to later.
+      - |
+        cat > deploy/image.env <<EOF
+        IMAGE_URI=$IMAGE:$VERSION_TAG
+        DEPLOY_ENV=$DEPLOY_ENV
+        AWS_REGION=$AWS_DEFAULT_REGION
+        SECRET_ID=nginx-s3-gateway/$DEPLOY_ENV
+        EOF
+      - cat deploy/image.env
+
+artifacts:
+  files:
+    - appspec.yml
+    - deploy/**/*
