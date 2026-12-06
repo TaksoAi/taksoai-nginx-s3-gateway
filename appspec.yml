@@ -1,0 +1,24 @@
+# CodeDeploy (EC2, in-place). The revision is produced by buildspec.yml and
+# contains only this file and deploy/ (hooks + image.env).
+version: 0.0
+os: linux
+files:
+  - source: /deploy
+    destination: /opt/nginx-s3-gateway/revision
+file_exists_behavior: OVERWRITE
+hooks:
+  AfterInstall:
+    # Pull the image and write the settings env file from Secrets Manager.
+    - location: deploy/hooks/after_install.sh
+      timeout: 600
+      runas: root
+  ApplicationStart:
+    # Replace the container on :80, keeping the previous one for rollback.
+    - location: deploy/hooks/application_start.sh
+      timeout: 300
+      runas: root
+  ValidateService:
+    # Health check; rolls back to the previous container on failure.
+    - location: deploy/hooks/validate_service.sh
+      timeout: 300
+      runas: root

@@ -2,7 +2,8 @@
 # as they change in DNS.
 
 # Use NGINX's non-blocking DNS resolution
-resolver ${DNS_RESOLVERS};
+resolver ${DNS_RESOLVERS} valid=30s ipv6=off;
+resolver_timeout 5s;
 
 upstream storage_urls {
     zone s3_backends 64k;
@@ -14,6 +15,6 @@ upstream storage_urls {
     # Keep idle connections open to S3 for better performance
     # This is especially important for serving many small files (e.g., Zoomify tiles)
     keepalive 100;
-    keepalive_timeout 300s;
+    keepalive_timeout 60s;
     keepalive_requests 1000;
 }
