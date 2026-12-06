@@ -1,0 +1,260 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  nginx-s3-gateway CI/CD: GitHub -> CodeBuild (build, test, push to ECR) ->
+  CodeDeploy (EC2 in place). Staging deploys on every push to the staging
+  branch; prod builds on every push to master and waits for manual approval.
+  Out of band (see README.md): the nginx-s3-gateway/<env> secrets and the
+  EC2 instance tags that select the deployment targets.
+
+Parameters:
+  RepositoryId:
+    Type: String
+    Default: TaksoAi/taksoai-nginx-s3-gateway
+  GitHubConnectionArn:
+    Type: String
+    Description: CodeStar connection with access to the repository.
+    Default: arn:aws:codestar-connections:us-east-1:580823172414:connection/c12a610d-8399-4f01-bcbd-f116ef0f3e9d
+  StagingBranch:
+    Type: String
+    Default: staging
+  ProdBranch:
+    Type: String
+    Default: master
+  EcrRepositoryName:
+    Type: String
+    Default: taksoai/nginx-s3-gateway
+  ArtifactBucket:
+    Type: String
+    Description: Existing CodePipeline artifact bucket (shared with the other pipelines).
+    Default: codepipeline-us-east-1-255150419349
+  PipelineRoleArn:
+    Type: String
+    Description: Existing CodePipeline service role used by the other pipelines.
+    Default: arn:aws:iam::580823172414:role/taksoai-CodePipeline-Service-Role
+  CodeDeployRoleArn:
+    Type: String
+    Description: Existing CodeDeploy service role used by the other deployment groups.
+    Default: arn:aws:iam::580823172414:role/taksoai-CodeDeployServiceRole
+  ProdTargetGroupName:
+    Type: String
+    Description: ALB target group in front of the prod gateways (instances are taken out during their deploy).
+    Default: proxy-static-target-prod
+  StagingInstanceTag:
+    Type: String
+    Default: ec2-nginx-s3-gateway-testing-group
+  ProdInstanceTag:
+    Type: String
+    Default: ec2-nginx-s3-gateway-prod-group
+
+Resources:
+  # ---------------------------------------------------------------- CodeBuild
+  CodeBuildRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: codebuild-nginx-s3-gateway-service-role
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: codebuild.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: nginx-s3-gateway-build
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogGroup, logs:CreateLogStream, logs:PutLogEvents]
+                Resource:
+                  - !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/codebuild/staging-nginx-s3-gateway-build*
+                  - !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/codebuild/PROD-NGINX-S3-GATEWAY-BUILD*
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:BatchGetImage
+                  - ecr:GetDownloadUrlForLayer
+                  - ecr:InitiateLayerUpload
+                  - ecr:UploadLayerPart
+                  - ecr:CompleteLayerUpload
+                  - ecr:PutImage
+                Resource: !Sub arn:aws:ecr:${AWS::Region}:${AWS::AccountId}:repository/${EcrRepositoryName}
+              - Effect: Allow
+                Action: [s3:GetObject, s3:GetObjectVersion, s3:PutObject]
+                Resource: !Sub arn:aws:s3:::${ArtifactBucket}/*
+              - Effect: Allow
+                Action: [s3:GetBucketAcl, s3:GetBucketLocation]
+                Resource: !Sub arn:aws:s3:::${ArtifactBucket}
+
+  StagingBuild:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: staging-nginx-s3-gateway-build
+      ServiceRole: !GetAtt CodeBuildRole.Arn
+      Source: { Type: CODEPIPELINE, BuildSpec: buildspec.yml }
+      Artifacts: { Type: CODEPIPELINE }
+      TimeoutInMinutes: 20
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_SMALL
+        Image: aws/codebuild/amazonlinux2-x86_64-standard:5.0
+        PrivilegedMode: true # docker build
+        EnvironmentVariables:
+          - { Name: DEPLOY_ENV, Value: staging }
+      LogsConfig:
+        CloudWatchLogs: { Status: ENABLED }
+
+  ProdBuild:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: PROD-NGINX-S3-GATEWAY-BUILD
+      ServiceRole: !GetAtt CodeBuildRole.Arn
+      Source: { Type: CODEPIPELINE, BuildSpec: buildspec.yml }
+      Artifacts: { Type: CODEPIPELINE }
+      TimeoutInMinutes: 20
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_SMALL
+        Image: aws/codebuild/amazonlinux2-x86_64-standard:5.0
+        PrivilegedMode: true # docker build
+        EnvironmentVariables:
+          - { Name: DEPLOY_ENV, Value: prod }
+      LogsConfig:
+        CloudWatchLogs: { Status: ENABLED }
+
+  # --------------------------------------------------------------- CodeDeploy
+  StagingDeployApp:
+    Type: AWS::CodeDeploy::Application
+    Properties:
+      ApplicationName: staging-nginx-s3-gateway-deploy
+      ComputePlatform: Server
+
+  StagingDeployGroup:
+    Type: AWS::CodeDeploy::DeploymentGroup
+    Properties:
+      ApplicationName: !Ref StagingDeployApp
+      DeploymentGroupName: nginx-s3-gateway-testing-deploy-group
+      ServiceRoleArn: !Ref CodeDeployRoleArn
+      DeploymentConfigName: CodeDeployDefault.OneAtATime
+      DeploymentStyle:
+        DeploymentType: IN_PLACE
+        DeploymentOption: WITHOUT_TRAFFIC_CONTROL # single host, no load balancer
+      Ec2TagSet:
+        Ec2TagSetList:
+          - Ec2TagGroup:
+              - { Key: !Ref StagingInstanceTag, Type: KEY_ONLY }
+      AutoRollbackConfiguration:
+        Enabled: true
+        Events: [DEPLOYMENT_FAILURE]
+
+  ProdDeployApp:
+    Type: AWS::CodeDeploy::Application
+    Properties:
+      ApplicationName: PROD-NGINX-S3-GATEWAY-DEPLOY
+      ComputePlatform: Server
+
+  ProdDeployGroup:
+    Type: AWS::CodeDeploy::DeploymentGroup
+    Properties:
+      ApplicationName: !Ref ProdDeployApp
+      DeploymentGroupName: nginx-s3-gateway-prod-deploy-group
+      ServiceRoleArn: !Ref CodeDeployRoleArn
+      # One host at a time; each is deregistered from the ALB target group
+      # while its container is swapped, so prod has no downtime.
+      DeploymentConfigName: CodeDeployDefault.OneAtATime
+      DeploymentStyle:
+        DeploymentType: IN_PLACE
+        DeploymentOption: WITH_TRAFFIC_CONTROL
+      LoadBalancerInfo:
+        TargetGroupInfoList:
+          - Name: !Ref ProdTargetGroupName
+      Ec2TagSet:
+        Ec2TagSetList:
+          - Ec2TagGroup:
+              - { Key: !Ref ProdInstanceTag, Type: KEY_ONLY }
+      AutoRollbackConfiguration:
+        Enabled: true
+        Events: [DEPLOYMENT_FAILURE]
+
+  # ------------------------------------------------------------- CodePipeline
+  StagingPipeline:
+    Type: AWS::CodePipeline::Pipeline
+    Properties:
+      Name: staging-nginx-s3-gateway-pipeline
+      RoleArn: !Ref PipelineRoleArn
+      ArtifactStore: { Type: S3, Location: !Ref ArtifactBucket }
+      Stages:
+        - Name: Source
+          Actions:
+            - Name: Source
+              ActionTypeId: { Category: Source, Owner: AWS, Provider: CodeStarSourceConnection, Version: "1" }
+              Configuration:
+                ConnectionArn: !Ref GitHubConnectionArn
+                FullRepositoryId: !Ref RepositoryId
+                BranchName: !Ref StagingBranch
+                DetectChanges: true
+                OutputArtifactFormat: CODE_ZIP
+              OutputArtifacts: [{ Name: SourceArtifact }]
+        - Name: Build
+          Actions:
+            - Name: Build
+              ActionTypeId: { Category: Build, Owner: AWS, Provider: CodeBuild, Version: "1" }
+              Configuration: { ProjectName: !Ref StagingBuild }
+              InputArtifacts: [{ Name: SourceArtifact }]
+              OutputArtifacts: [{ Name: BuildArtifact }]
+        - Name: Deploy
+          Actions:
+            - Name: Deploy
+              ActionTypeId: { Category: Deploy, Owner: AWS, Provider: CodeDeploy, Version: "1" }
+              Configuration:
+                ApplicationName: !Ref StagingDeployApp
+                DeploymentGroupName: !Ref StagingDeployGroup
+              InputArtifacts: [{ Name: BuildArtifact }]
+
+  ProdPipeline:
+    Type: AWS::CodePipeline::Pipeline
+    Properties:
+      Name: PROD-NGINX-S3-GATEWAY-PIPELINE
+      RoleArn: !Ref PipelineRoleArn
+      ArtifactStore: { Type: S3, Location: !Ref ArtifactBucket }
+      Stages:
+        - Name: Source
+          Actions:
+            - Name: Source
+              ActionTypeId: { Category: Source, Owner: AWS, Provider: CodeStarSourceConnection, Version: "1" }
+              Configuration:
+                ConnectionArn: !Ref GitHubConnectionArn
+                FullRepositoryId: !Ref RepositoryId
+                BranchName: !Ref ProdBranch
+                DetectChanges: true
+                OutputArtifactFormat: CODE_ZIP
+              OutputArtifacts: [{ Name: SourceArtifact }]
+        - Name: Build
+          Actions:
+            - Name: Build
+              ActionTypeId: { Category: Build, Owner: AWS, Provider: CodeBuild, Version: "1" }
+              Configuration: { ProjectName: !Ref ProdBuild }
+              InputArtifacts: [{ Name: SourceArtifact }]
+              OutputArtifacts: [{ Name: BuildArtifact }]
+        - Name: Approval
+          Actions:
+            - Name: ApproveProdDeploy
+              ActionTypeId: { Category: Approval, Owner: AWS, Provider: Manual, Version: "1" }
+              Configuration:
+                CustomData: Image is built and pushed (ECR tag prod-<sha>). Approve to roll it out to the prod gateways, one host at a time.
+        - Name: Deploy
+          Actions:
+            - Name: Deploy
+              ActionTypeId: { Category: Deploy, Owner: AWS, Provider: CodeDeploy, Version: "1" }
+              Configuration:
+                ApplicationName: !Ref ProdDeployApp
+                DeploymentGroupName: !Ref ProdDeployGroup
+              InputArtifacts: [{ Name: BuildArtifact }]
+
+Outputs:
+  StagingPipeline:
+    Value: !Ref StagingPipeline
+  ProdPipeline:
+    Value: !Ref ProdPipeline

@@ -1,88 +1,38 @@
 name: CI
 
-# Controls when the action will run. Triggers the workflow on push or pull request
-# events but only for the master branch
+# Build and test only. Images are built, pushed to ECR and deployed by
+# AWS CodePipeline (see buildspec.yml / appspec.yml).
 on:
   push:
-    branches: [ master ]
+    branches: [ master, staging ]
   pull_request:
-    branches: [ master ]
+    branches: [ master, staging ]
 
-# A workflow run is made up of one or more jobs that can run sequentially or in parallel
 jobs:
-  build:
+  build-and-test:
     runs-on: ubuntu-latest
-
-    if: github.ref != 'refs/heads/master'
     steps:
-      # Checks-out your repository under $GITHUB_WORKSPACE, so your job can access it
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@v4
 
-      - name: Install dependencies
-        run: sudo apt-get install -y wait-for-it
-      - name: Run tests - latest njs version
-        run: ./test.sh latest-njs-oss
-      - name: Run tests - stable njs version
-        run: ./test.sh oss
+      - name: Build image
+        run: docker build -f Dockerfile.oss --tag nginx-s3-gateway:ci .
 
-  build_and_deploy:
-    runs-on: ubuntu-latest
+      - name: NJS unit tests
+        run: |
+          docker run --rm -v "$PWD/test/unit:/var/tmp" --workdir /var/tmp \
+            -e S3_DEBUG=true -e S3_STYLE=virtual \
+            -e S3_ACCESS_KEY_ID=unit_test -e S3_SECRET_KEY=unit_test \
+            -e S3_BUCKET_NAME=unit_test -e S3_SERVER=unit_test \
+            -e S3_SERVER_PROTO=https -e S3_SERVER_PORT=443 \
+            -e S3_REGION=test-1 -e AWS_SIGS_VERSION=4 \
+            --entrypoint /usr/bin/njs nginx-s3-gateway:ci \
+            -t module -p /etc/nginx /var/tmp/s3gateway_test.js
 
-    if: github.ref == 'refs/heads/master'
-    steps:
-      # Checks-out your repository under $GITHUB_WORKSPACE, so your job can access it
-      - uses: actions/checkout@v2
-
-      - name: Get current date
-        id: date
-        run: echo "::set-output name=date::$(date +'%Y%m%d')"
-      - name: Configure Github Package Registry
-        run: echo ${{ secrets.GITHUB_TOKEN }} | docker login docker.pkg.github.com -u $GITHUB_ACTOR --password-stdin
-      - name: Install dependencies
-        run: sudo apt-get install -y wait-for-it
-      - name: Run tests - latest njs version
-        run: ./test.sh latest-njs-oss
-      - name: Run tests - stable njs version
-        run: ./test.sh oss
-      # latest-njs-oss image push [Github]
-      - name: Tag container image for Push to github [latest-njs-oss date]
-        run: docker tag nginx-s3-gateway:latest-njs-oss docker.pkg.github.com/$GITHUB_REPOSITORY/nginx-oss-s3-gateway:latest-njs-oss-${{ steps.date.outputs.date }}
-      - name: Tag container image for Push to github [latest-njs-oss]
-        run: docker tag nginx-s3-gateway:latest-njs-oss docker.pkg.github.com/$GITHUB_REPOSITORY/nginx-oss-s3-gateway:latest-njs-oss
-      - name: Push container image to github [latest-njs-oss date]
-        run: docker push docker.pkg.github.com/$GITHUB_REPOSITORY/nginx-oss-s3-gateway:latest-njs-oss-${{ steps.date.outputs.date }}
-      - name: Push container image to github [latest-njs-oss]
-        run: docker push docker.pkg.github.com/$GITHUB_REPOSITORY/nginx-oss-s3-gateway:latest-njs-oss
-      # oss image push [Github]
-      - name: Tag container image for Push to github [oss date]
-        run: docker tag nginx-s3-gateway:latest docker.pkg.github.com/$GITHUB_REPOSITORY/nginx-oss-s3-gateway:latest-${{ steps.date.outputs.date }}
-      - name: Tag container image for Push to github [oss]
-        run: docker tag nginx-s3-gateway:latest docker.pkg.github.com/$GITHUB_REPOSITORY/nginx-oss-s3-gateway:latest
-      - name: Push container image to github [oss date]
-        run: docker push docker.pkg.github.com/$GITHUB_REPOSITORY/nginx-oss-s3-gateway:latest-${{ steps.date.outputs.date }}
-      - name: Push container image to github [oss latest]
-        run: docker push docker.pkg.github.com/$GITHUB_REPOSITORY/nginx-oss-s3-gateway:latest
-      # Login to Docker Hub
-      - name: Login to Docker Hub
-        uses: docker/login-action@v1
-        with:
-          username: ${{ secrets.DOCKER_HUB_USERNAME }}
-          password: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
-      # latest-njs-oss image push [Docker Hub]
-      - name: Tag container image for Push to Docker Hub [latest-njs-oss date]
-        run: docker tag nginx-s3-gateway:latest-njs-oss nginxinc/nginx-s3-gateway:latest-njs-oss-${{ steps.date.outputs.date }}
-      - name: Tag container image for Push to Docker Hub [latest-njs-oss]
-        run: docker tag nginx-s3-gateway:latest-njs-oss nginxinc/nginx-s3-gateway:latest-njs-oss
-      - name: Push container image to Docker Hub [latest-njs-oss date]
-        run: docker push nginxinc/nginx-s3-gateway:latest-njs-oss-${{ steps.date.outputs.date }}
-      - name: Push container image to Docker Hub [latest-njs-oss]
-        run: docker push nginxinc/nginx-s3-gateway:latest-njs-oss
-      # oss image push [Docker Hub]
-      - name: Tag container image for Push to Docker Hub [oss date]
-        run: docker tag nginx-s3-gateway:latest nginxinc/nginx-s3-gateway:latest-${{ steps.date.outputs.date }}
-      - name: Tag container image for Push to Docker Hub [oss]
-        run: docker tag nginx-s3-gateway:latest nginxinc/nginx-s3-gateway:latest
-      - name: Push container image to Docker Hub [oss date]
-        run: docker push nginxinc/nginx-s3-gateway:latest-${{ steps.date.outputs.date }}
-      - name: Push container image to Docker Hub [oss latest]
-        run: docker push nginxinc/nginx-s3-gateway:latest
+      - name: Validate rendered NGINX config
+        run: |
+          docker run --rm \
+            -e S3_BUCKET_NAME=ci-check -e S3_ACCESS_KEY_ID=x -e S3_SECRET_KEY=y \
+            -e S3_SERVER=s3.us-east-1.amazonaws.com -e S3_SERVER_PORT=443 \
+            -e S3_SERVER_PROTO=https -e S3_REGION=us-east-1 -e S3_STYLE=virtual \
+            -e AWS_SIGS_VERSION=4 -e ALLOW_DIRECTORY_LIST=false \
+            nginx-s3-gateway:ci nginx -t
