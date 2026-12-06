@@ -5,13 +5,6 @@
 resolver ${DNS_RESOLVERS} valid=30s ipv6=off;
 resolver_timeout 5s;
 
-# proxy_pass uses $s3_backend (shared template with OSS). On Plus it names the
-# upstream group below, which already re-resolves DNS via `resolve` and keeps
-# a keepalive pool to S3.
-map "" $s3_backend {
-    default "storage_urls";
-}
-
 upstream storage_urls {
     zone s3_backends 64k;
 
@@ -22,6 +15,6 @@ upstream storage_urls {
     # Keep idle connections open to S3 for better performance
     # This is especially important for serving many small files (e.g., Zoomify tiles)
     keepalive 100;
-    keepalive_timeout 300s;
+    keepalive_timeout 60s;
     keepalive_requests 1000;
 }
